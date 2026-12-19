@@ -55,3 +55,11 @@ add_executable(perfect_drone
 target_link_libraries(perfect_drone
         ${THIRD_PARTY}
         )
+
+# Offline renderer check (see src/render_equiv.cpp); needs no ROS master.
+add_executable(render_equiv
+        src/render_equiv.cpp
+        )
+target_link_libraries(render_equiv
+        ${THIRD_PARTY}
+        )

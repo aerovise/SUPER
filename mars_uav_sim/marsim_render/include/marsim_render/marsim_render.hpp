@@ -58,6 +58,8 @@
 #include <string>
 #include <numeric>
 #include <tr1/unordered_map>
+#include <atomic>
+#include <memory>
 
 // 系统头文件
 #include <unistd.h>
@@ -185,6 +187,28 @@ namespace marsim {
         vec_E<Vec3f> depth_ptcloud_vec;
         vec_E<Vec3f> g_eigen_pt_vec;
         std::vector<unsigned int> points_index_infov;
+
+        // Per-frame visibility pruning of the static map (see select_visible_points in marsim_render.cpp).
+        // Environment: MARSIM_RENDER_PRUNE=0 draws the whole map every frame, as before; =check draws both the
+        // whole map and the pruned set every frame, compares the depth and colour buffers pixel by pixel and logs the
+        // number of mismatching pixels (to MARSIM_CHECK_LOG if set, else stdout); MARSIM_PRUNE_THREADS (default 4)
+        // caps the OpenMP threads the prune uses.
+        bool prune_enabled{true};
+        bool prune_check{false};
+        int prune_threads{4};
+        std::vector<float> chk_depth_full, chk_red_full, chk_depth_pruned, chk_red_pruned;
+        long chk_frames{0};
+        long long chk_total_mismatch{0};
+        std::string chk_log_path;
+        void chk_log(const std::string& line);
+        std::ofstream frame_log;   // MARSIM_FRAME_LOG: one line per frame with the render time in ms
+        std::vector<unsigned int> visible_idx;    // indices drawn this frame
+        std::vector<float> cand_depth;            // per point: sensor-frame range, < 0 when the shader culls it
+        std::vector<float> cand_x, cand_y;        // per point: window position of the splat centre
+        std::vector<float> cand_slo, cand_shi;    // per point: bounds on the gl_PointSize the shader computes
+        std::vector<uint8_t> keep_flag;           // per point: 1 = draw
+        std::vector<unsigned int> block_count;    // scratch for gathering the kept indices
+        std::unique_ptr<std::atomic<uint32_t>[]> zmin;  // per pixel: nearest guaranteed-covering depth (float bits)
         pcl::PointCloud<pcl::PointXYZI> dyn_clouds;
 
         void read_pointcloud_fromfile(const std::string& map_filename);
@@ -200,6 +224,8 @@ namespace marsim {
         void load_pcd_file(std::string file_name, pcl::PointCloud<PointType>& cloud_color_mesh);
 
         void init_pointcloud_data();
+
+        void select_visible_points(const Eigen::Vector3f& camera_pos, const Eigen::Matrix3f& world2body);
 
         cv::Mat colormap_depth_img(cv::Mat & depth_mat);
 

@@ -1,4 +1,11 @@
 #include <utility>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <algorithm>
+#include <cmath>
+#include <omp.h>
+#include <fstream>
 
 #include "marsim_render/marsim_render.hpp"
 
@@ -115,7 +122,7 @@ namespace marsim {
         glBindVertexArray(VAO);
         glBindBuffer(GL_ARRAY_BUFFER, VBO);
         glBufferData(GL_ARRAY_BUFFER, sizeof(decimal_t) * 3 * (g_eigen_pt_vec.size() + 0), g_eigen_pt_vec.data(),
-                     GL_DYNAMIC_DRAW);
+                     GL_STATIC_DRAW);  // the map never changes after load
 
 
         // position attribute
@@ -128,7 +135,46 @@ namespace marsim {
         // glGenBuffers(1, &EBO);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(unsigned int) * (points_index_infov.size() + 0),
-                     points_index_infov.data(), GL_DYNAMIC_DRAW);
+                     points_index_infov.data(), GL_STATIC_DRAW);
+
+        {
+            const char* prune_env = std::getenv("MARSIM_RENDER_PRUNE");
+            const std::string prune_mode = prune_env != nullptr ? prune_env : "";
+            prune_enabled = prune_mode != "0";
+            prune_check = prune_mode == "check";
+            const char* thr_env = std::getenv("MARSIM_PRUNE_THREADS");
+            prune_threads = std::max(1, thr_env != nullptr ? std::atoi(thr_env) : 4);
+            const char* log_env = std::getenv("MARSIM_CHECK_LOG");
+            chk_log_path = log_env != nullptr ? log_env : "";
+            if (prune_enabled && cfg_.polar_resolution > 0.4f + 1e-6f) {
+                // the prune's margins were validated at polar_resolution <= 0.4 deg (footprints of 2 px and up)
+                std::cout << "[MARSIM] visibility pruning disabled: polar_resolution " << cfg_.polar_resolution
+                          << " > 0.4 deg is outside the validated range" << std::endl;
+                prune_enabled = false;
+                prune_check = false;
+            }
+            const char* flog_env = std::getenv("MARSIM_FRAME_LOG");
+            if (flog_env != nullptr && *flog_env != '\0') {
+                frame_log.open(flog_env, std::ios::app);
+            }
+            if (prune_check) {
+                const size_t npx = static_cast<size_t>(cfg_.width) * cfg_.height;
+                chk_depth_full.resize(npx);
+                chk_red_full.resize(npx);
+                chk_depth_pruned.resize(npx);
+                chk_red_pruned.resize(npx);
+            }
+            const size_t n_pts = g_eigen_pt_vec.size() / 2;
+            cand_depth.resize(n_pts);
+            cand_x.resize(n_pts);
+            cand_y.resize(n_pts);
+            cand_slo.resize(n_pts);
+            cand_shi.resize(n_pts);
+            zmin.reset(new std::atomic<uint32_t>[static_cast<size_t>(cfg_.width) * cfg_.height]);
+            visible_idx.reserve(n_pts);
+            std::cout << "[MARSIM] visibility pruning " << (prune_check ? "check" : prune_enabled ? "on" : "off")
+                      << " (" << prune_threads << " threads)" << std::endl;
+        }
 
 
         ourShader.use();
@@ -148,7 +194,20 @@ namespace marsim {
         std::cout << "========== OpenGL Info ==========" << std::endl;
     }
 
+    void MarsimRender::chk_log(const std::string& line) {
+        if (chk_log_path.empty()) {
+            std::cout << line << std::endl;
+            return;
+        }
+        std::ofstream f(chk_log_path, std::ios::app);
+        f << line << std::endl;
+    }
+
     MarsimRender::~MarsimRender() {
+        if (prune_check) {
+            chk_log("[MARSIM-CHECK] FINAL frames " + std::to_string(chk_frames) + " total_mismatch " +
+                    std::to_string(chk_total_mismatch));
+        }
         // 确保 OpenGL 上下文有效
         if (glfwGetCurrentContext()) {
             if (VAO != 0) {
@@ -175,6 +234,7 @@ namespace marsim {
         pcl::PointCloud<PointType>::Ptr output_pointcloud
     ) {
         ScopeTimer timer("TOTAL", cfg_.print_time_consumption);
+        const auto frame_t0 = std::chrono::steady_clock::now();
 
         //avia pattern
         {
@@ -379,12 +439,50 @@ namespace marsim {
         // glColor3f(1.0f,0.0f,0.0f);
         // glDrawArrays(GL_POINTS, 0, g_eigen_pt_vec.size()/2);
         // glDrawElements(GL_POINTS, g_eigen_pt_vec.size()/2, GL_UNSIGNED_INT, 0);
-        glDrawElements(GL_POINTS, points_index_infov.size(), GL_UNSIGNED_INT, 0);
+        if (prune_enabled) {
+            select_visible_points(camera_pos, world2body);
+            if (prune_check) {
+                // reference: the whole map, depth and colour read back before the pruned set is drawn
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(unsigned int) * points_index_infov.size(),
+                             points_index_infov.data(), GL_STREAM_DRAW);
+                glDrawElements(GL_POINTS, points_index_infov.size(), GL_UNSIGNED_INT, 0);
+                glReadPixels(0, 0, cfg_.width, cfg_.height, GL_DEPTH_COMPONENT, GL_FLOAT, chk_depth_full.data());
+                glReadPixels(0, 0, cfg_.width, cfg_.height, GL_RED, GL_FLOAT, chk_red_full.data());
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            }
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(unsigned int) * visible_idx.size(),
+                         visible_idx.data(), GL_STREAM_DRAW);
+            glDrawElements(GL_POINTS, visible_idx.size(), GL_UNSIGNED_INT, 0);
+            if (prune_check) {
+                glReadPixels(0, 0, cfg_.width, cfg_.height, GL_DEPTH_COMPONENT, GL_FLOAT, chk_depth_pruned.data());
+                glReadPixels(0, 0, cfg_.width, cfg_.height, GL_RED, GL_FLOAT, chk_red_pruned.data());
+                long mism = 0;
+                for (size_t k = 0; k < chk_depth_full.size(); k++) {
+                    if (std::memcmp(&chk_depth_full[k], &chk_depth_pruned[k], sizeof(float)) != 0 ||
+                        std::memcmp(&chk_red_full[k], &chk_red_pruned[k], sizeof(float)) != 0) {
+                        mism++;
+                    }
+                }
+                chk_frames++;
+                chk_total_mismatch += mism;
+                chk_log("[MARSIM-CHECK] frame " + std::to_string(chk_frames) + " drawn " +
+                        std::to_string(visible_idx.size()) + " mismatch " + std::to_string(mism) + " total " +
+                        std::to_string(chk_total_mismatch));
+            }
+        }
+        else {
+            glDrawElements(GL_POINTS, points_index_infov.size(), GL_UNSIGNED_INT, 0);
+        }
 
         glfwSwapBuffers(window);
         glfwPollEvents();
 
         read_depth(16, depth_ptcloud_vec,output_pointcloud);
+
+        if (frame_log.is_open()) {
+            frame_log << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frame_t0).count()
+                      << std::endl;
+        }
 
         static int cnt = 0;
         static double total_t = timer.stop();
@@ -395,6 +493,201 @@ namespace marsim {
             cnt = 0;
             total_t = 0;
             std::cout << " -- [MARSIM] Running FPS: " << fps << std::endl;
+        }
+    }
+
+    // Select the map points worth sending to the rasteriser this frame.
+    //
+    // llvmpipe pays about 100 ns per submitted point on the calling thread (vertex stage, clip, binning), whether
+    // or not the point ends up in the depth buffer, and the map has 1.7M points, most behind a nearer one.
+    // The sensor range cannot prune them here (the 50 m map lies entirely within sensing_horizon), so this does
+    // a conservative visibility test on all CPU cores before the draw, reproducing the vertex shader's projection:
+    //   1. every point's range, window position and gl_PointSize are computed (as 360camera.vs does). The shader's
+    //      size is 2 * ceil(asin(cover / range) / resolution); where that ceil is within rounding distance of a
+    //      step, the size is only known to +-1 step, so a lower and an upper bound are kept (slo, shi);
+    //   2. every point writes its depth into a per-pixel minimum over the pixels its square certainly covers
+    //      (size slo, less a 0.3 px edge margin);
+    //   3. a point is dropped only if every pixel its square could cover (size shi, plus the margin) already holds
+    //      a depth more than 1 cm nearer, so the depth test rejects it everywhere.
+    // Points the shader itself culls (outside [sensing_blind, sensing_horizon]) are dropped here too. Anything
+    // uncertain (huge footprints, shader asin undefined) is kept, so the depth buffer, and hence the published
+    // cloud, is the same as drawing every point. Indices stay in map order.
+    void MarsimRender::select_visible_points(const Eigen::Vector3f& camera_pos, const Eigen::Matrix3f& world2body) {
+        const int W = cfg_.width;
+        const int H = cfg_.height;
+        const long n = static_cast<long>(g_eigen_pt_vec.size() / 2);
+        const float horizon = cfg_.sensing_horizon;
+        const float blind = cfg_.sensing_blind;
+        const float kx = 360.0f / cfg_.yaw_fov;
+        const float ky = 360.0f / cfg_.vertical_fov;
+        const float cover = 0.55f * 1.7321f * cfg_.downsample_res;
+        const float res_rad = cfg_.polar_resolution * static_cast<float>(M_PI) / 180.0f;
+        const float pi = static_cast<float>(M_PI);
+        const float inf_f = std::numeric_limits<float>::infinity();
+        uint32_t inf_bits;
+        std::memcpy(&inf_bits, &inf_f, sizeof(inf_bits));
+        const long n_pix = static_cast<long>(W) * H;
+        const Eigen::Matrix3f R = world2body;
+        const float cx = camera_pos.x(), cy = camera_pos.y(), cz = camera_pos.z();
+        const float kEdge = 0.3f;            // pixels: slack on the rasteriser's coverage rule
+        const float kMaxSplat = 4.0f;        // pixels: largest half-size written in pass 1
+        const float kBigFootprint = 10.0f;   // pixels: half-size above which a point is kept without testing
+
+        ScopeTimer timer_pass1("Prune pass 1 (project, splat)", cfg_.print_time_consumption);
+        std::atomic<uint32_t>* zm = zmin.get();
+        #pragma omp parallel for schedule(static) num_threads(prune_threads)
+        for (long i = 0; i < n_pix; i++) {
+            zm[i].store(inf_bits, std::memory_order_relaxed);
+        }
+
+        // pass 1: project, and splat guaranteed coverage into the per-pixel minimum
+        #pragma omp parallel for schedule(static) num_threads(prune_threads)
+        for (long i = 0; i < n; i++) {
+            const Vec3f& p = g_eigen_pt_vec[2 * i];
+            const float dx = static_cast<float>(p.x()) - cx;
+            const float dy = static_cast<float>(p.y()) - cy;
+            const float dz = static_cast<float>(p.z()) - cz;
+            const float bx = R(0, 0) * dx + R(0, 1) * dy + R(0, 2) * dz;
+            const float by = R(1, 0) * dx + R(1, 1) * dy + R(1, 2) * dz;
+            const float bz = R(2, 0) * dx + R(2, 1) * dy + R(2, 2) * dz;
+            const float depth = std::sqrt(bx * bx + by * by + bz * bz);
+            // a margin on both ends: a point at the exact boundary is kept, never splatted
+            if (depth > horizon + 0.01f || depth < blind - 0.01f) {
+                cand_depth[i] = -1.0f;
+                continue;
+            }
+            const float ndc_x = -std::atan2(by, bx) / pi * kx;
+            const float ndc_y = std::atan2(bz, std::sqrt(bx * bx + by * by)) / pi * ky;
+            if (!std::isfinite(depth) || !std::isfinite(ndc_x) || !std::isfinite(ndc_y)) {
+                // NaN or inf coordinates: the shader result is undefined, so draw the point and never splat it
+                cand_depth[i] = 1.0f;
+                cand_x[i] = 0.0f;
+                cand_y[i] = 0.0f;
+                cand_slo[i] = 2.0f;
+                cand_shi[i] = 1e6f;
+                continue;
+            }
+            // yaw seam, vertical edge and poles: atan2 is unstable there, so the point is drawn and never splatted
+            const bool unstable = std::fabs(ndc_x) > 1.0f - 1e-3f || std::fabs(ndc_y) > 1.0f - 1e-3f ||
+                                  bx * bx + by * by <= (1e-3f * depth) * (1e-3f * depth);
+            const float wx = (ndc_x + 1.0f) * 0.5f * static_cast<float>(W);
+            const float wy = (ndc_y + 1.0f) * 0.5f * static_cast<float>(H);
+            const float ratio = cover / depth;
+            float slo, shi;
+            if (ratio >= 0.99f) {
+                slo = 2.0f;      // the shader's asin() is undefined or steep here: no guarantee, no bound
+                shi = 1e6f;
+            }
+            else {
+                const float s_raw = std::asin(ratio) / res_rad;
+                const float k = std::ceil(s_raw);
+                const float tol = 0.02f + 2e-5f * s_raw;   // distance to a ceil step below which the shader may differ
+                const bool near_step = (k - s_raw < tol) || (s_raw - (k - 1.0f) < tol);
+                slo = 2.0f * std::max(1.0f, near_step ? k - 1.0f : k);
+                shi = 2.0f * (near_step ? k + 1.0f : k);
+            }
+            if (unstable) {
+                shi = 1e6f;   // kept without testing
+            }
+            cand_depth[i] = depth;
+            cand_x[i] = wx;
+            cand_y[i] = wy;
+            cand_slo[i] = slo;
+            cand_shi[i] = shi;
+
+            const bool inside = !unstable &&
+                                depth >= blind + 0.01f && depth <= horizon - 0.01f;
+            if (!inside) {
+                continue;
+            }
+            // pixels i with |i + 0.5 - w| <= slo / 2 - kEdge are covered whatever the exact rasteriser rule
+            // (slo >= 2, so the interval is never empty)
+            const float r1 = std::min(slo * 0.5f - kEdge, kMaxSplat);
+            const int x0 = std::max(static_cast<int>(std::ceil(wx - 0.5f - r1)), 0);
+            const int x1 = std::min(static_cast<int>(std::floor(wx - 0.5f + r1)), W - 1);
+            const int y0 = std::max(static_cast<int>(std::ceil(wy - 0.5f - r1)), 0);
+            const int y1 = std::min(static_cast<int>(std::floor(wy - 0.5f + r1)), H - 1);
+            uint32_t db;
+            std::memcpy(&db, &depth, sizeof(db));   // positive floats order like their bit patterns
+            for (int y = y0; y <= y1; y++) {
+                for (int x = x0; x <= x1; x++) {
+                    std::atomic<uint32_t>& cell = zm[static_cast<size_t>(y) * W + x];
+                    uint32_t cur = cell.load(std::memory_order_relaxed);
+                    while (db < cur && !cell.compare_exchange_weak(cur, db, std::memory_order_relaxed)) {}
+                }
+            }
+        }
+        timer_pass1.stop();
+
+        // pass 2: keep a point unless it is certainly hidden on every pixel it can cover
+        ScopeTimer timer_pass2("Prune pass 2 (test)", cfg_.print_time_consumption);
+        keep_flag.resize(static_cast<size_t>(n));
+        #pragma omp parallel for schedule(dynamic, 4096) num_threads(prune_threads)
+        for (long i = 0; i < n; i++) {
+            const float depth = cand_depth[i];
+            if (depth < 0.0f) {
+                keep_flag[i] = 0;   // culled by the shader (range)
+                continue;
+            }
+            const float wx = cand_x[i], wy = cand_y[i];
+            const float r2 = cand_shi[i] * 0.5f + kEdge;   // pixels i with |i + 0.5 - w| <= r2 may be covered
+            bool hidden = false;
+            if (r2 <= kBigFootprint) {
+                const int x0 = std::max(static_cast<int>(std::ceil(wx - 0.5f - r2)), 0);
+                const int x1 = std::min(static_cast<int>(std::floor(wx - 0.5f + r2)), W - 1);
+                const int y0 = std::max(static_cast<int>(std::ceil(wy - 0.5f - r2)), 0);
+                const int y1 = std::min(static_cast<int>(std::floor(wy - 0.5f + r2)), H - 1);
+                if (x0 <= x1 && y0 <= y1) {
+                    const float limit = depth - (0.01f + 2e-4f * depth);
+                    hidden = true;
+                    for (int y = y0; y <= y1 && hidden; y++) {
+                        for (int x = x0; x <= x1; x++) {
+                            const uint32_t bits = zm[static_cast<size_t>(y) * W + x].load(std::memory_order_relaxed);
+                            float z;
+                            std::memcpy(&z, &bits, sizeof(z));
+                            if (!(z < limit)) {
+                                hidden = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            keep_flag[i] = hidden ? 0 : 1;
+        }
+        timer_pass2.stop();
+
+        // gather the kept indices, in map order
+        ScopeTimer timer_gather("Prune gather", cfg_.print_time_consumption);
+        const long kBlock = 16384;
+        const long n_blocks = (n + kBlock - 1) / kBlock;
+        block_count.assign(static_cast<size_t>(n_blocks) + 1, 0);
+        #pragma omp parallel for schedule(static) num_threads(prune_threads)
+        for (long b = 0; b < n_blocks; b++) {
+            long c = 0;
+            const long end = std::min(n, (b + 1) * kBlock);
+            for (long i = b * kBlock; i < end; i++) {
+                c += keep_flag[i];
+            }
+            block_count[b + 1] = static_cast<unsigned int>(c);
+        }
+        for (long b = 0; b < n_blocks; b++) {
+            block_count[b + 1] += block_count[b];
+        }
+        visible_idx.resize(block_count[n_blocks]);
+        #pragma omp parallel for schedule(static) num_threads(prune_threads)
+        for (long b = 0; b < n_blocks; b++) {
+            unsigned int w = block_count[b];
+            const long end = std::min(n, (b + 1) * kBlock);
+            for (long i = b * kBlock; i < end; i++) {
+                if (keep_flag[i]) {
+                    visible_idx[w++] = static_cast<unsigned int>(i);
+                }
+            }
+        }
+        timer_gather.stop();
+        if (cfg_.print_time_consumption) {
+            std::cout << " -- [MARSIM] drawing " << visible_idx.size() << " of " << n << " map points" << std::endl;
         }
     }
 
